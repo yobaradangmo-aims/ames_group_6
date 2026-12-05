@@ -5,9 +5,12 @@ missing values are learned on the reference data (the Ames Housing data) and the
 applied unchanged to any new data, so that new houses are treated like the training houses.
 """
 
+import re
+
 import numpy as np
 import pandas as pd
-from lightgbm import LGBMRegressor
+import xgboost as xgb
+from xgboost import XGBRegressor
 from sklearn.model_selection import KFold, train_test_split
 
 SEED = 42
@@ -21,9 +24,9 @@ NUM_ZERO = ["Mas_Vnr_Area", "BsmtFin_SF_1", "BsmtFin_SF_2", "Bsmt_Unf_SF", "Tota
 DROP = ["Order", "PID", "Garage_Yr_Blt"]
 TARGET = "SalePrice"
 
-# Tuned parameters of the LightGBM regression (notebook, Section 6.3)
-MODEL_PARAMS = dict(n_estimators=500, learning_rate=0.05, num_leaves=15, subsample=0.8,
-                    subsample_freq=1, random_state=SEED, n_jobs=2, verbose=-1)
+# Tuned parameters of the XGBoost regression, best test RMSE of the project (notebook, Section 6.3)
+MODEL_PARAMS = dict(n_estimators=500, learning_rate=0.05, max_depth=3, subsample=0.8,
+                    tree_method="hist", enable_categorical=True, random_state=SEED, n_jobs=2)
 
 # Fields asked in the one-house form, with a plain label
 KEY_FIELDS = {
@@ -76,11 +79,42 @@ def plain(col):
     return PLAIN.get(col, col.replace("_", " "))
 
 
-def normalise_columns(df):
-    """Same column names as the notebook: spaces and slashes become underscores."""
+ALIASES = {"neighbourhood": "Neighborhood", "id": "PID", "parcelid": "PID", "price": "SalePrice",
+           "saleprice": "SalePrice", "livingarea": "Gr_Liv_Area"}
+HELPERS = ["_house_id", "_filled_columns", "_missing_key_fields", "_imputed_keys"]
+
+
+def _key(name):
+    return re.sub(r"[^a-z0-9]", "", str(name).lower())
+
+
+def normalise_columns(df, known=None):
+    """Same column names as the notebook: spaces and slashes become underscores.
+    With `known`, names are matched whatever their spelling: 'Gr Liv Area', 'GrLivArea' (Kaggle) and
+    'gr_liv_area' all become 'Gr_Liv_Area'."""
     df = df.copy()
     df.columns = (df.columns.astype(str).str.strip().str.replace(" ", "_").str.replace("/", "_"))
-    return df.drop(columns=[c for c in df.columns if c.startswith("Unnamed")])
+    df = df.drop(columns=[c for c in df.columns if c.startswith("Unnamed")])
+    if known is not None:
+        canon = {_key(k): k for k in known}
+        canon.update({k: v for k, v in ALIASES.items()})
+        df = df.rename(columns={c: canon[_key(c)] for c in df.columns if _key(c) in canon})
+        df = df.loc[:, ~df.columns.duplicated()]
+    return df
+
+
+def to_number(series):
+    """'$1,500', ' 1 500 ', '1500.0' become 1500; anything else becomes missing."""
+    if pd.api.types.is_numeric_dtype(series):
+        return series.astype(float)
+    txt = series.astype(str).str.replace("\u00a0", "", regex=False).str.strip().str.replace(r"[\s$,]", "", regex=True)
+    txt = txt.replace({"": None, "nan": None, "NaN": None, "NA": None, "None": None, "-": None})
+    return pd.to_numeric(txt, errors="coerce")
+
+
+# Values outside these limits are impossible and treated as missing
+VALID = {"Overall_Qual": (1, 10), "Overall_Cond": (1, 10), "Mo_Sold": (1, 12), "Year_Built": (1800, 2030),
+         "Year_Remod_Add": (1800, 2030), "Yr_Sold": (1990, 2030), "Gr_Liv_Area": (100, 20000), "Lot_Area": (100, 1_000_000)}
 
 
 class Preprocessor:
@@ -107,12 +141,36 @@ class Preprocessor:
                            [("Bsmt_Exposure", bs), ("BsmtFin_Type_2", bs), ("Garage_Finish", gr),
                             ("Garage_Qual", gr), ("Garage_Cond", gr)]}
         self.vnr_mode = ref.loc[ref["Mas_Vnr_Type"] != "Absent", "Mas_Vnr_Type"].mode()[0]
+        self.levels_ci = {c: {str(v).lower(): str(v) for v in ref[c].dropna().unique()} for c in self.cat}
+        # numbers read as text in the reference (none expected) are ignored here
         return self
 
     def transform(self, df):
         """Return the cleaned table and a list of (step, rows or columns affected, detail)."""
         log = []
-        df = normalise_columns(df)
+        n_in = len(df)
+        before_names = list(df.columns)
+        df = normalise_columns(df, known=self.features + [TARGET] + DROP)
+        renamed = sum(1 for a, b in zip(before_names, df.columns) if str(a).strip() != b and str(a).strip().replace(" ", "_").replace("/", "_") != b)
+        if renamed:
+            log.append(("Column names written another way recognised (for example GrLivArea or Neighbourhood)", renamed, ""))
+        known_cols = [c for c in df.columns if c in self.features + [TARGET] + DROP]
+        ignored = [c for c in df.columns if c not in known_cols]
+        if ignored:
+            log.append(("Columns not used by the model, ignored", len(ignored), ", ".join(map(str, ignored[:10]))))
+        # house identifier kept aside before any row is removed
+        ids = df["PID"].map(lambda v: str(int(v)) if isinstance(v, (int, float, np.integer, np.floating)) and not pd.isna(v)
+                            and float(v).is_integer() else str(v)) if "PID" in df.columns else pd.Series([f"House {i + 1}" for i in range(len(df))], index=df.index)
+        df = df[known_cols].copy()
+        df["_house_id"] = ids.values
+        empty = df.drop(columns=["_house_id"]).isna().all(axis=1)
+        if empty.any():
+            df = df[~empty]
+            log.append(("Empty rows removed", int(empty.sum()), ""))
+        dup = df.drop(columns=["_house_id"]).duplicated()
+        if dup.any():
+            df = df[~dup]
+            log.append(("Duplicated rows removed (same house entered twice)", int(dup.sum()), ""))
         n0 = len(df)
         dropped = [c for c in DROP if c in df.columns]
         df = df.drop(columns=dropped)
@@ -128,14 +186,39 @@ class Preprocessor:
             log.append(("Columns not provided, filled with typical Ames values", len(missing_cols),
                         ", ".join(missing_cols[:12]) + (" ..." if len(missing_cols) > 12 else "")))
 
-        for c in self.num:
+        invalid = pd.DataFrame(False, index=df.index, columns=self.num)
+        for c in self.num + ([TARGET] if TARGET in df.columns else []):
             before = df[c].notna()
-            df[c] = pd.to_numeric(df[c], errors="coerce")
+            df[c] = to_number(df[c])
             bad = int((before & df[c].isna()).sum())
             if bad:
-                log.append((f"Non-numeric values in {c} treated as missing", bad, ""))
+                log.append((f"Unreadable values in {c} treated as missing", bad, "text where a number was expected"))
+                if c in invalid:
+                    invalid[c] |= before & df[c].isna()
+            neg = df[c] < 0
+            if neg.any():
+                df.loc[neg, c] = np.nan
+                log.append((f"Negative values in {c} treated as missing", int(neg.sum()), ""))
+                if c in invalid:
+                    invalid[c] |= neg
+            if c in VALID:
+                lo, hi = VALID[c]
+                out = df[c].notna() & ~df[c].between(lo, hi)
+                if out.any():
+                    df.loc[out, c] = np.nan
+                    log.append((f"Impossible values in {c} treated as missing", int(out.sum()), f"allowed range {lo} to {hi}"))
+                    invalid[c] |= out
         for c in self.cat:
+            df[c] = df[c].astype(object)
             df[c] = df[c].where(df[c].isna(), df[c].astype(str).str.strip())
+            df.loc[df[c].isin(["", "nan", "NaN", "None"]), c] = np.nan
+            if c in self.levels_ci and df[c].notna().any():
+                low = df[c].dropna().astype(str).str.lower()
+                fixed = low.map(self.levels_ci[c])
+                change = fixed.notna() & (fixed != df.loc[low.index, c])
+                if change.any():
+                    df.loc[change[change].index, c] = fixed[change]
+                    log.append((f"Spelling of {c} values harmonised (case, spaces)", int(change.sum()), ""))
         if "MS_SubClass" in df:
             df["MS_SubClass"] = df["MS_SubClass"].where(df["MS_SubClass"].isna(),
                                                         df["MS_SubClass"].astype(str).str.replace(r"\.0$", "", regex=True))
@@ -148,8 +231,8 @@ class Preprocessor:
         if n_abs:
             log.append(("Empty cells meaning 'no such feature' set to Absent", n_abs, "pool, garage, basement, fence..."))
         provided_zero = [c for c in NUM_ZERO if c not in missing_cols]
-        n_zero = int(df[provided_zero].isna().sum().sum())
-        df[provided_zero] = df[provided_zero].fillna(0)
+        n_zero = int((df[provided_zero].isna() & ~invalid[provided_zero]).sum().sum())
+        df[provided_zero] = df[provided_zero].fillna(0).mask(invalid[provided_zero])
         if n_zero:
             log.append(("Empty areas or counts of absent features set to 0", n_zero, ""))
 
@@ -182,6 +265,12 @@ class Preprocessor:
             df.loc[bad, "Year_Remod_Add"] = df.loc[bad, "Year_Built"]
             log.append(("Renovation year before construction year: set to construction year", int(bad.sum()), ""))
 
+        given_keys = [k for k in KEY_FIELDS if k not in missing_cols]
+        gk_num = [k for k in given_keys if k in invalid]
+        flags = df[given_keys].isna()
+        flags[gk_num] = flags[gk_num] | invalid[gk_num]
+        df["_imputed_keys"] = flags.apply(
+            lambda r: ", ".join(plain(k) for k, v in r.items() if v), axis=1) if given_keys else ""
         n_num = int(df[self.num].isna().sum().sum())
         df[self.num] = df[self.num].fillna(self.medians)
         n_cat = int(df[self.cat].isna().sum().sum())
@@ -190,8 +279,11 @@ class Preprocessor:
             log.append(("Other empty cells filled with the typical Ames value (median or most frequent)", n_num + n_cat, ""))
 
         if TARGET in df.columns:
-            df[TARGET] = pd.to_numeric(df[TARGET], errors="coerce")
-        log.insert(0, ("Rows received", n0, ""))
+            bad = df[TARGET].notna() & (df[TARGET] < 1000)
+            if bad.any():
+                df.loc[bad, TARGET] = np.nan
+                log.append(("Sale prices below 1,000 dollars ignored", int(bad.sum()), ""))
+        log.insert(0, ("Rows received", n_in, f"{n0} kept"))
         return df, log
 
     def as_model_input(self, df, levels):
@@ -219,7 +311,7 @@ def build(raw_ref, extra=None):
     ranges.columns = ["min", "max"]
     X = pre.as_model_input(ref, levels)
     y = ref[TARGET]
-    model = LGBMRegressor(**MODEL_PARAMS).fit(X, y)
+    model = XGBRegressor(**MODEL_PARAMS).fit(X, y)
     return dict(pre=pre, ref=ref, levels=levels, ranges=ranges, model=model)
 
 
@@ -233,7 +325,7 @@ def holdout_error(raw_ref, extra=None):
     levels = {c: sorted(ref[c].astype(str).unique()) for c in pre.cat}
     X, y = pre.as_model_input(ref, levels), ref[TARGET]
     Xa, Xb, ya, yb = train_test_split(X, y, test_size=0.2, stratify=pd.qcut(y, 10, labels=False), random_state=SEED)
-    pred = LGBMRegressor(**MODEL_PARAMS).fit(Xa, ya).predict(Xb)
+    pred = XGBRegressor(**MODEL_PARAMS).fit(Xa, ya).predict(Xb)
     return float(np.sqrt(np.mean((pred - yb) ** 2))), len(ref)
 
 
@@ -255,6 +347,8 @@ def predict(bundle, clean):
         unknown = [c for c in pre.cat if str(row[c]) not in levels[c]]
         if unknown:
             r.append("Unknown category in " + ", ".join(plain(c) for c in unknown[:4]))
+        if row.get("_imputed_keys", ""):
+            r.append(f"{row['_imputed_keys']} missing or invalid in the file, replaced by a typical value")
         if row["_missing_key_fields"] > 3:
             r.append(f"{int(row['_missing_key_fields'])} of the {len(KEY_FIELDS)} key fields were not provided")
         reasons.append("; ".join(r))
@@ -269,10 +363,10 @@ def predict(bundle, clean):
 
 
 def explain(bundle, clean_row):
-    """Contribution of each predictor to one prediction (TreeSHAP, computed by LightGBM)."""
+    """Contribution of each predictor to one prediction (TreeSHAP, computed by XGBoost)."""
     pre, model, levels = bundle["pre"], bundle["model"], bundle["levels"]
     X = pre.as_model_input(clean_row, levels)
-    contrib = model.predict(X, pred_contrib=True)[0]
+    contrib = model.get_booster().predict(xgb.DMatrix(X, enable_categorical=True), pred_contribs=True)[0]
     base = float(contrib[-1])
     s = pd.Series(contrib[:-1], index=pre.features)
     return base, s

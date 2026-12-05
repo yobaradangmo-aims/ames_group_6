@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="48" viewBox="0 0 240 48">
+  <rect x="2" y="6" width="36" height="36" rx="10" fill="#9B1C1C"/>
+  <path d="M11 30 L20 21 L29 30" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M14 28 V35 H26 V28" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="48" y="33" font-family="Georgia, 'Times New Roman', serif" font-size="25" font-weight="700" fill="#ffffff">Ames<tspan fill="#F08A7A">Lens</tspan></text>
+</svg>

@@ -7,7 +7,7 @@ AmesLens lets a city hall or a tax office:
 
 1. add houses (CSV or Excel file by drag and drop, or one house in a form);
 2. see how the data are cleaned, with every correction listed;
-3. get a predicted market value for each house, with a reliability flag and an explanation;
+3. get a predicted market value for each house from the project's best model (XGBoost), with a reliability flag and an explanation;
 4. use a decision dashboard: values by neighbourhood, sales to review, fairness check;
 5. update the model with newly recorded sales.
 
@@ -19,7 +19,7 @@ A user guide is built into the app (first page).
 app.py                         the Streamlit app
 ameslens_core.py               cleaning, model, prediction and explanation
 requirements.txt               Python packages
-packages.txt                   system package needed by LightGBM on Streamlit Cloud
+packages.txt                   system library for the boosting model on Streamlit Cloud (OpenMP)
 .streamlit/config.toml         colours and settings of the app
 data/AmesHousing.csv           reference data (De Cock, 2011) used to train the model
 examples/                      two test files: full columns, and key columns only
