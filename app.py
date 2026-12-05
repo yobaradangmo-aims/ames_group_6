@@ -529,22 +529,21 @@ def page_dash():
          "Simple answers for decision-makers: where properties are worth the most, how values are spread, whether the "
          "estimates are close to real prices, and which properties to look at first.")
     clean, t, log = batch_table()
-    ref = bundle["ref"]
-    using_ref = t is None
-    if using_ref:
-        callout("No properties loaded yet. The page shows the <b>Ames sales used to train the model</b>, with their real "
-                "prices. Load your own properties on the <i>Add data</i> page.", "amber")
-        t = pd.DataFrame({"House": ref.index.astype(str), "Neighbourhood": ref["Neighborhood"].map(core.nb_name),
-                          "Living area (sq ft)": ref["Gr_Liv_Area"], "Quality": ref["Overall_Qual"],
-                          "Year built": ref["Year_Built"], "Predicted price": ref["SalePrice"],
-                          "Reliability": "OK", "Reason": "", "Known area": True})
+    if t is None:
+        callout("No properties loaded yet. The dashboard shows only the properties you add on the <i>Add data</i> "
+                "page (step 1). To see how it works, you can load 25 sample houses.", "amber")
+        if st.button(":material/science: Try with 25 sample houses"):
+            ss.raw_new = load_raw_reference().sample(25, random_state=7).drop(columns=["Order"]).reset_index(drop=True)
+            ss.source = "sample houses"
+            st.rerun()
+        st.stop()
     t = t.rename(columns={"House": "Property", "Neighbourhood": "Area", "Predicted price": "Value"})
-    word = "sale price" if using_ref else "estimated value"
+    word = "estimated value"
 
     with st.container(border=True):
         f1, f2 = st.columns([3, 2])
         areas = f1.multiselect(":material/location_on: Areas", sorted(t["Area"].unique()), placeholder="All areas")
-        only_verify = f2.toggle(":material/flag: Only estimates to verify", disabled=using_ref)
+        only_verify = f2.toggle(":material/flag: Only estimates to verify")
     d = t.copy()
     if areas:
         d = d[d["Area"].isin(areas)]
@@ -610,7 +609,7 @@ def page_dash():
     st.altair_chart(styled(hc.properties(height=240)), width="stretch")
 
     # 3. estimates against real prices
-    has_price = (not using_ref) and "Sale price" in d and d["Sale price"].notna().any()
+    has_price = "Sale price" in d and d["Sale price"].notna().any()
     if has_price:
         p = d.dropna(subset=["Sale price"]).copy()
         gap = p["Gap (%)"].abs()
@@ -655,7 +654,7 @@ def page_dash():
             tooltip=["Area", alt.Tooltip("Difference (%):Q", format="+.1f"), "Sales", "Verdict"])
         zero = alt.Chart(pd.DataFrame({"x": [0]})).mark_rule(color=MIST).encode(x="x:Q")
         st.altair_chart(styled((fc + zero).properties(height=max(200, 32 * len(fair)))), width="stretch")
-    elif not using_ref:
+    else:
         callout("Add a <code>SalePrice</code> column with real sale prices to see whether the estimates are close to real "
                 "prices and whether any area is valued too high or too low.", "amber")
 
