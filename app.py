@@ -180,7 +180,7 @@ def base_bundle():
 
 
 ss = st.session_state
-for k, v in {"raw_new": None, "bundle": None, "added_rows": None, "source": None}.items():
+for k, v in {"raw_new": None, "bundle": None, "added_rows": None, "source": None, "file_problem": None}.items():
     ss.setdefault(k, v)
 bundle = ss.bundle or base_bundle()
 pre = bundle["pre"]
@@ -222,6 +222,67 @@ def key_fields_found(raw):
     return [f for f in core.KEY_FIELDS if f in cols]
 
 
+REQUIRED = ["Gr_Liv_Area", "Overall_Qual", "Neighborhood"]
+SPELLINGS = {"Neighborhood": "Neighborhood, neighbourhood", "Gr_Liv_Area": "Gr_Liv_Area, Gr Liv Area, GrLivArea",
+             "Overall_Qual": "Overall_Qual, Overall Qual, OverallQual", "Year_Built": "Year_Built, YearBuilt",
+             "Kitchen_Qual": "Kitchen_Qual, KitchenQual (Ex, Gd, TA, Fa, Po)"}
+
+
+def check_file(raw):
+    """Problems that make a file unusable. Returns (problems, found key columns)."""
+    problems = []
+    if raw.empty:
+        return ["The file has no rows of data."], []
+    unnamed = [c for c in raw.columns if str(c).startswith("Unnamed")]
+    if len(unnamed) >= max(2, len(raw.columns) // 2):
+        problems.append("Most columns have no name. The first row of the file must hold the column names "
+                        "(no title, logo or empty line above the table).")
+    found = key_fields_found(raw)
+    missing_req = [c for c in REQUIRED if c not in found]
+    if missing_req:
+        problems.append("Required column(s) not found: <b>" + ", ".join(missing_req) + "</b>. "
+                        "Without them the value of a house cannot be estimated.")
+    elif "Gr_Liv_Area" in found:
+        norm = core.normalise_columns(raw, known=pre.features + ["SalePrice", "PID"])
+        area = core.to_number(norm["Gr_Liv_Area"])
+        if not area.between(*core.VALID["Gr_Liv_Area"]).any():
+            problems.append("The column <b>Gr_Liv_Area</b> has no readable living area (a number between 100 and "
+                            "20,000 sq ft). Check that it holds numbers, not text.")
+    if not problems and not len(pre.transform(raw)[0]):
+        problems.append("After cleaning, no usable row is left: the file holds only empty or duplicate rows.")
+    return problems, found
+
+
+def file_rules(found=None, open_=False):
+    """The rules a file must follow, with templates to download."""
+    with st.expander(":material/rule: Rules for a valid file", expanded=open_):
+        st.markdown(
+            "1. **Format**: CSV (comma or semicolon) or Excel `.xlsx`, one house per row.\n"
+            "2. **First row = column names**, with no title or empty line above the table.\n"
+            "3. **Required columns**: `Gr_Liv_Area` (living area in sq ft), `Overall_Qual` (grade 1 to 10) and "
+            "`Neighborhood` (Ames area code, e.g. NAmes, CollgCr).\n"
+            "4. **Recommended**: the other 13 key columns below. Each missing one is filled with a typical value and "
+            "the house may be marked Check.\n"
+            "5. **Numbers as numbers**: `1694` or `1,694`, not `about 1700` or `1694 sq ft`.\n"
+            "6. **Optional**: `SalePrice` (real sale price) and `PID` (parcel number). Other columns are ignored.")
+        rows = []
+        for k, v in core.KEY_FIELDS.items():
+            status = "" if found is None else ("found" if k in found else ("MISSING (required)" if k in REQUIRED else "missing"))
+            rows.append((k, status, "yes" if k in REQUIRED else "", v, SPELLINGS.get(k, k)))
+        cols = ["Column", "In your file", "Required", "Meaning", "Accepted names"]
+        df = pd.DataFrame(rows, columns=cols)
+        if found is None:
+            df = df.drop(columns="In your file")
+        st.dataframe(df, hide_index=True, width="stretch")
+        c1, c2 = st.columns(2)
+        c1.download_button(":material/table_view: Template with the 16 key columns",
+                           pd.DataFrame(columns=["PID"] + list(core.KEY_FIELDS) + ["SalePrice"]).to_csv(index=False),
+                           "ameslens_template_key_columns.csv", width="stretch", key=f"tpl_{open_}")
+        c2.download_button(":material/download: Sample file (25 houses)",
+                           load_raw_reference().sample(25, random_state=7).drop(columns=["Order"]).to_csv(index=False),
+                           "ameslens_sample.csv", width="stretch", key=f"smp_{open_}")
+
+
 # ----------------------------------------------------------------------------- sidebar
 st.logo(os.path.join("assets", "logo.svg"), size="large",
         icon_image=os.path.join("assets", "logo_icon.svg"))
@@ -255,7 +316,9 @@ def page_guide():
     with st.expander(":material/upload_file: Step 1. Add data: which file, which columns", expanded=True):
         st.markdown("""
 A table with **one row per house**, in **CSV** or **Excel (.xlsx)**, up to 50 MB. Column names follow the Ames Housing
-format: `Gr Liv Area` and `Gr_Liv_Area` both work. You do **not** need all 80 columns. Columns that are missing are
+format: `Gr Liv Area` and `Gr_Liv_Area` both work. You do **not** need all 80 columns, but three are **required**:
+`Gr_Liv_Area`, `Overall_Qual` and `Neighborhood`. A file without them, without column names in the first row, or
+without any readable living area is **refused**: the app says why and shows the rules to follow. Columns that are missing are
 filled with typical Ames values, but the value of a house is more precise when its **16 key columns** are given.
 Add a **`SalePrice`** column when the real sale price is known: it lets the app spot suspicious sales, check fairness
 and update the model. A **`PID`** column (parcel number) is used as the house identifier if present.
@@ -361,8 +424,9 @@ template and compare the names; the *Add data* page tells you how many key colum
 
 **What if my file does not follow the template?** Columns with other names are matched when they mean the same thing
 (GrLivArea, gr liv area, Gr_Liv_Area). Extra columns are ignored and listed. Missing columns get a typical value and
-the houses are marked Check. If none of the 16 key columns is recognised, or no usable row is left after cleaning, the
-file is refused and nothing is valued.
+the houses are marked Check. The file is refused, with the reason and the rules to follow, when a required column
+(Gr_Liv_Area, Overall_Qual, Neighborhood) is missing, when the first row does not hold the column names, when no
+living area can be read, or when no usable row is left after cleaning.
 
 **Can I use the app on a phone?** Yes. Open the menu with the arrow at the top left; tables can be scrolled sideways.
 
@@ -382,28 +446,33 @@ def page_add():
             try:
                 new = (pd.read_csv(up, sep=None, engine="python") if up.name.lower().endswith(".csv")
                        else pd.read_excel(up))
-                found = key_fields_found(new) if not new.empty else []
-                if new.empty:
-                    st.error("The file has no rows.")
-                elif not found:
-                    st.error("None of the 16 key columns was recognised, so this file cannot be valued. It was not "
-                             "loaded. Use the template from the user guide (for example Gr_Liv_Area, Neighborhood, "
-                             "Overall_Qual, Year_Built).")
-                elif not len(pre.transform(new)[0]):
-                    st.error("After cleaning, no usable row is left (empty or duplicate rows only). The file was not loaded.")
+                problems, found = check_file(new)
+                if problems:
+                    ss.file_problem = (up.name, problems, found)
                 else:
+                    ss.file_problem = None
                     ss.raw_new = new if (mode.startswith("Replace") or ss.raw_new is None) else pd.concat([ss.raw_new, new], ignore_index=True)
                     ss.source = up.name
                     st.success(f"{len(new):,} houses loaded from {up.name}. {len(found)} of the 16 key columns found.")
-                    if len(found) < 5:
-                        st.warning("Few key columns were recognised. These houses will be valued with typical values "
-                                   "for the missing columns and marked Check. Compare the column names with the template "
-                                   "in the user guide.")
+                    if len(found) < 8:
+                        st.warning(f"Only {len(found)} of the 16 key columns were found. The missing ones are filled with "
+                                   "typical values, so some houses will be marked Check. See the rules below.")
             except Exception as e:
-                st.error(f"The file could not be read ({type(e).__name__}). Save it as CSV (comma separated) or .xlsx and try again.")
+                ss.file_problem = (up.name, [f"The file could not be read ({type(e).__name__}). It may be damaged, "
+                                             "password-protected or in another format. Open it and save it again as "
+                                             "CSV or .xlsx."], None)
+        if ss.get("file_problem"):
+            name, problems, found = ss.file_problem
+            st.error(f"**{name} was not loaded.** Nothing was changed in the current batch.")
+            callout("<b>Why:</b><br>" + "<br>".join("&bull; " + p for p in problems) +
+                    "<br><br><b>What to do:</b> correct the file using the rules below, or start from the template, "
+                    "then load it again.", "amber")
+        file_rules(found=ss.file_problem[2] if ss.get("file_problem") else None,
+                   open_=bool(ss.get("file_problem")))
         if c2.button(":material/science: Try with 25 sample houses", width="stretch"):
             ss.raw_new = load_raw_reference().sample(25, random_state=7).drop(columns=["Order"]).reset_index(drop=True)
             ss.source = "sample houses"
+            ss.file_problem = None
             st.success("25 sample houses loaded, with their real sale price. They come from the Ames data itself: use them "
                        "to try the app, not to update the model.")
     with tab2:
